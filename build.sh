@@ -85,10 +85,17 @@ _mark_stage_done() {
 	touch "$stamp"
 }
 
+_GNAT_MAJOR="${GCC_VERSION%%.*}"
+
 # Install dependencies
 sudo apt update
-sudo apt install -y build-essential curl
-sudo apt install -y libgmp-dev libmpfr-dev libmpc-dev zlib1g-dev libisl-dev libncurses-dev
+if ! apt-cache show "gnat-${_GNAT_MAJOR}" >/dev/null 2>&1; then
+	sudo apt install -y software-properties-common
+	sudo add-apt-repository -y ppa:ubuntu-toolchain-r/test
+	sudo apt update
+fi
+sudo apt install -y curl unzip g++-${_GNAT_MAJOR} gnat-${_GNAT_MAJOR}
+sudo apt install -y libgmp-dev libmpfr-dev libmpc-dev zlib1g-dev libisl-dev libncurses-dev libzstd-dev
 
 pushd $_TMP_DIR
 
@@ -164,9 +171,36 @@ export PATH="$_PREFIX/bin:$PATH"
 # Stage 3: GCC.
 # Skipped when gcc was already built successfully for this version/arch.
 # ---------------------------------------------------------------------------
-if ! _stage_done gcc "$_PREFIX/bin/$_HOST_PLATFORM-gcc"; then
+if ! _stage_done gcc "$_PREFIX/bin/$_HOST_PLATFORM-gnatmake"; then
 	# Only the gcc build dir is wiped; the prefix (with binutils) is kept.
+	# Invalidate the archive stamp so Stage 4 re-packages the rebuilt toolchain.
 	rm -rf "$_BUILD_DIR/newer-toolchain-build"
+	rm -f "$_STATE_DIR/.stamp-archive-${_STAMP_SUFFIX}"
+
+	# Debian/Ubuntu co-installable gnat-N packages only install versioned
+	# binaries (gnatmake-N, gnatbind-N, ...), while GCC's configure (with
+	# --host=x86_64-linux-gnu) looks for x86_64-linux-gnu-{gcc,g++,gnat*}
+	# and gnattools/Makefile.in calls unversioned gnat* names on PATH.
+	# Use exec wrappers so each tool preserves its real argv[0] path.
+	if command -v "gnatmake-${_GNAT_MAJOR}" >/dev/null 2>&1; then
+		_GNAT_SHIM_DIR="$_TMP_DIR/gnat-bin"
+		mkdir -p "$_GNAT_SHIM_DIR"
+		for _tool in gcc g++ gnat gnatbind gnatchop gnatclean gnatkr gnatlink gnatls gnatmake gnatname gnatprep; do
+			_real_tool="$(command -v "${_tool}-${_GNAT_MAJOR}" || true)"
+			if [ -n "$_real_tool" ]; then
+				for _wrapper in "${_tool}" "x86_64-linux-gnu-${_tool}"; do
+					cat > "$_GNAT_SHIM_DIR/${_wrapper}" <<EOF
+#!/bin/sh
+exec "$_real_tool" "\$@"
+EOF
+					chmod +x "$_GNAT_SHIM_DIR/${_wrapper}"
+				done
+			fi
+		done
+		export PATH="$_GNAT_SHIM_DIR:$PATH"
+		export CC="gcc-${_GNAT_MAJOR}"
+		export CXX="g++-${_GNAT_MAJOR}"
+	fi
 
 	# Extract GCC source
 	tar -xf $GCC_SRC_FILE -C $_TMP_DIR/
@@ -204,7 +238,7 @@ if ! _stage_done gcc "$_PREFIX/bin/$_HOST_PLATFORM-gcc"; then
 			--enable-libatomic-ifuncs=no \
 			--prefix=$_PREFIX \
 			--with-gmp --with-mpfr --with-mpc --with-system-zlib \
-			--enable-languages=c,c++,fortran \
+			--enable-languages=c,c++,fortran,ada \
 			--enable-plugins --enable-libgomp \
 			--enable-gnu-indirect-function \
 			--disable-libcilkrts --disable-libsanitizer \

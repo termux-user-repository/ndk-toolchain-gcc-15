@@ -30,7 +30,7 @@ _setup_standalone_toolchain_ndk_r17c() {
 	fi
 
 	# Setup a standalone toolchain
-	python $_CACHE_DIR/android-ndk-r17c/build/tools/make_standalone_toolchain.py \
+	python3 $_CACHE_DIR/android-ndk-r17c/build/tools/make_standalone_toolchain.py \
 				--arch $_NDKARCH --api $_API_LEVEL --install-dir $TOOLCHAIN_DIR
 
 	# Modify sysroot
