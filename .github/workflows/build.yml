@@ -7,60 +7,98 @@ on:
       - v**
   pull_request:
 jobs:
+  prepare:
+    name: Prepare Build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      tree_sha: ${{ steps.meta.outputs.tree_sha }}
+      release_tag: ${{ steps.meta.outputs.release_tag }}
+      reuse_run_id: ${{ steps.meta.outputs.reuse_run_id }}
+    steps:
+      - name: Checkout Repo
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+      - name: Compute tree SHA and check reusable artifacts
+        id: meta
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          COMMIT_MSG: ${{ github.event.head_commit.message }}
+        run: python3 .github/scripts/prepare.py
+
   build:
     name: Build Toolchain
-    runs-on: ubuntu-22.04
+    needs: prepare
+    if: needs.prepare.outputs.reuse_run_id == ''
+    runs-on: ubuntu-24.04
     strategy:
       matrix:
         target_arch: [aarch64, arm, i686, x86_64]
     steps:
-    - name: Checkout Repo
-      uses: actions/checkout@main
-      with:
-        path: ${{ github.workspace }}
-    - name: Build Toolchain
-      env:
-        TOOLCHAIN_ARCH: ${{ matrix.target_arch }}
-      run: |
-        bash ./build.sh
-    - name: Waiting for debugger
-      if: ${{ failure() }}
-      uses: mxschmitt/action-tmate@v3
-    - name: Upload Build Archive
-      uses: actions/upload-artifact@v4
-      with:
-        name: newer-toolchain-${{ matrix.target_arch }}-${{ github.sha }}
-        path: ${{ github.workspace }}/build/
+      - name: Checkout Repo
+        uses: actions/checkout@v4
+        with:
+          path: ${{ github.workspace }}
+      - name: Build Toolchain
+        env:
+          TOOLCHAIN_ARCH: ${{ matrix.target_arch }}
+        run: |
+          bash ./build.sh
+      - name: Upload Build Archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: newer-toolchain-${{ matrix.target_arch }}-${{ needs.prepare.outputs.tree_sha }}
+          path: ${{ github.workspace }}/build/
+
   release:
     name: Create Github Release
-    if: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/') }}
-    needs: build
-    runs-on: ubuntu-22.04
+    needs: [prepare, build]
+    if: >-
+      !failure() && !cancelled() &&
+      needs.prepare.result == 'success' &&
+      (needs.build.result == 'success' || needs.build.result == 'skipped') &&
+      needs.prepare.outputs.release_tag != ''
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: read
+      contents: write
     steps:
-      - name: Fetch archives
+      - name: Fetch archives (reused run)
+        if: needs.prepare.outputs.reuse_run_id != ''
         uses: actions/download-artifact@v4
         with:
+          run-id: ${{ needs.prepare.outputs.reuse_run_id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          pattern: newer-toolchain-*-${{ needs.prepare.outputs.tree_sha }}
+          path: ./
+      - name: Fetch archives (current run)
+        if: needs.prepare.outputs.reuse_run_id == ''
+        uses: actions/download-artifact@v4
+        with:
+          pattern: newer-toolchain-*-${{ needs.prepare.outputs.tree_sha }}
           path: ./
       - name: Copy archives
+        env:
+          TREE_SHA: ${{ needs.prepare.outputs.tree_sha }}
         run: |
-          cp newer-toolchain-*-${{ github.sha }}/*.tar.bz2 ./
-      - name: Get checksums
-        id: checksums
-        run: |
-          checksums=$(printf 'SHA-256:\n```\n%s\n```\n' "$(sha256sum *.tar.bz2)")
-          checksums="${checksums//'%'/'%25'}"
-          checksums="${checksums//$'\n'/'%0A'}"
-          checksums="${checksums//$'\r'/'%0D'}"
-          echo "::set-output name=checksums::$checksums"
-      - name: Get tag
-        id: tag
-        uses: dawidd6/action-get-tag@v1
+          cp newer-toolchain-*-"${TREE_SHA}"/*.tar.bz2 ./
       - name: Publish GitHub release
-        uses: svenstaro/upload-release-action@v2
-        with:
-          repo_token: ${{ secrets.GITHUB_TOKEN }}
-          file: "*.tar.bz2"
-          file_glob: true
-          release_name: "Android NDK toolchain version r17c with gcc" 
-          tag: ${{ steps.tag.outputs.tag }}
-          body: ${{ steps.checksums.outputs.checksums }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ needs.prepare.outputs.release_tag }}
+        run: |
+          shopt -s nullglob
+          archives=(*.tar.bz2)
+          if [ "${#archives[@]}" -ne 4 ]; then
+            echo "Expected 4 toolchain archives, found ${#archives[@]}: ${archives[*]}"
+            exit 1
+          fi
+          printf 'SHA-256:\n```\n%s\n```\n' "$(sha256sum "${archives[@]}")" > notes.md
+          gh release create "$RELEASE_TAG" "${archives[@]}" \
+            --repo "${{ github.repository }}" \
+            --target "${{ github.sha }}" \
+            --title "Android NDK toolchain version r17c with gcc" \
+            --notes-file notes.md

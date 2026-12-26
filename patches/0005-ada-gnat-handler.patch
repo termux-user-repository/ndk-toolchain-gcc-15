@@ -1,0 +1,13 @@
+This handler is only for arm/aarch64 (requires sigtramp-android.o), so disable it anyway.
+
+--- a/gcc/ada/init.c
++++ b/gcc/ada/init.c
+@@ -2846,7 +2846,7 @@
+   __gnat_handler_installed = 1;
+ }
+ 
+-#elif defined(__ANDROID__)
++#elif 0
+ 
+ /*******************/
+ /* Android Section */
